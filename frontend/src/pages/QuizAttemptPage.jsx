@@ -49,6 +49,20 @@ function clearAttemptStorage(quizId, attemptId) {
   }
 }
 
+const pendingStartRequests = new Map();
+
+function startAttemptOnce(quizId) {
+  const key = String(quizId);
+  if (pendingStartRequests.has(key)) {
+    return pendingStartRequests.get(key);
+  }
+  const request = startAttempt(quizId).finally(() => {
+    pendingStartRequests.delete(key);
+  });
+  pendingStartRequests.set(key, request);
+  return request;
+}
+
 export default function QuizAttemptPage() {
   const { id: quizId } = useParams();
   const navigate = useNavigate();
@@ -67,21 +81,15 @@ export default function QuizAttemptPage() {
   const attemptRef = useRef(attempt);
   const submittingRef = useRef(false);
 
-  useEffect(() => {
-    answersRef.current = answers;
-  }, [answers]);
-
-  useEffect(() => {
-    attemptRef.current = attempt;
-  }, [attempt]);
-
   const resumeExistingAttempt = useCallback(
-    async (tentativeId) => {
+    async (tentativeId, cancelToken = { cancelled: false }) => {
       setLoading(true);
       setError(null);
       setConflictAttemptId(null);
       try {
         const data = await getAttempt(tentativeId);
+        if (cancelToken.cancelled) return;
+
         if (data.statut === 'CORRIGEE' || data.statut === 'EXPIREE') {
           clearAttemptStorage(quizId, tentativeId);
           navigate(`/attempt/${tentativeId}/result`, {
@@ -93,72 +101,97 @@ export default function QuizAttemptPage() {
         const activeId = data.tentative_id || tentativeId;
         window.sessionStorage.setItem(getAttemptStorageKey(quizId), String(activeId));
         const restoredAnswers = loadSavedAnswers(activeId);
-        setAttempt({
+        const nextAttempt = {
           tentative_id: activeId,
           deadline: data.deadline,
           questions: Array.isArray(data.questions) ? data.questions : [],
-        });
+        };
+        attemptRef.current = nextAttempt;
+        answersRef.current = restoredAnswers;
+        setAttempt(nextAttempt);
         setAnswers(restoredAnswers);
         setCurrentIndex(0);
       } catch (err) {
-        clearAttemptStorage(quizId, tentativeId);
+        if (cancelToken.cancelled) return;
+        if (err?.status === 404 || err?.status === 403) {
+          clearAttemptStorage(quizId, tentativeId);
+        }
         setError(getErrorMessage(err, 'Impossible de reprendre la tentative en cours.'));
       } finally {
-        setLoading(false);
+        if (!cancelToken.cancelled) {
+          setLoading(false);
+        }
       }
     },
     [navigate, quizId]
   );
 
-  const initAttempt = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    setConflictAttemptId(null);
+  const initAttempt = useCallback(
+    async (cancelToken = { cancelled: false }) => {
+      submittingRef.current = false;
+      setLoading(true);
+      setError(null);
+      setConflictAttemptId(null);
 
-    const savedId = window.sessionStorage.getItem(getAttemptStorageKey(quizId));
-    if (savedId) {
-      await resumeExistingAttempt(savedId);
-      return;
-    }
-
-    try {
-      const data = await startAttempt(quizId);
-      const activeId = data.tentative_id;
-      window.sessionStorage.setItem(getAttemptStorageKey(quizId), String(activeId));
-      setAttempt({
-        tentative_id: activeId,
-        deadline: data.deadline,
-        questions: Array.isArray(data.questions) ? data.questions : [],
-      });
-      setAnswers(loadSavedAnswers(activeId));
-      setCurrentIndex(0);
-    } catch (err) {
-      if (err?.status === 409) {
-        const foundId =
-          err?.data?.tentative_id ||
-          err?.data?.detail?.tentative_id ||
-          window.sessionStorage.getItem(getAttemptStorageKey(quizId));
-        setConflictAttemptId(foundId || null);
-        setError(getErrorMessage(err, 'Une tentative est déjà en cours pour ce quiz.'));
-      } else {
-        setError(getErrorMessage(err, 'Impossible de démarrer ce quiz.'));
+      const savedId = window.sessionStorage.getItem(getAttemptStorageKey(quizId));
+      if (savedId) {
+        await resumeExistingAttempt(savedId, cancelToken);
+        return;
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [quizId, resumeExistingAttempt]);
+
+      try {
+        const data = await startAttemptOnce(quizId);
+        if (cancelToken.cancelled) return;
+
+        const activeId = data.tentative_id;
+        window.sessionStorage.setItem(getAttemptStorageKey(quizId), String(activeId));
+        const restoredAnswers = loadSavedAnswers(activeId);
+        const nextAttempt = {
+          tentative_id: activeId,
+          deadline: data.deadline,
+          questions: Array.isArray(data.questions) ? data.questions : [],
+        };
+        attemptRef.current = nextAttempt;
+        answersRef.current = restoredAnswers;
+        setAttempt(nextAttempt);
+        setAnswers(restoredAnswers);
+        setCurrentIndex(0);
+      } catch (err) {
+        if (cancelToken.cancelled) return;
+        if (err?.status === 409) {
+          const foundId =
+            err?.data?.tentative_id ||
+            err?.data?.detail?.tentative_id ||
+            window.sessionStorage.getItem(getAttemptStorageKey(quizId));
+          setConflictAttemptId(foundId || null);
+          setError(getErrorMessage(err, 'Une tentative est déjà en cours pour ce quiz.'));
+        } else {
+          setError(getErrorMessage(err, 'Impossible de démarrer ce quiz.'));
+        }
+      } finally {
+        if (!cancelToken.cancelled) {
+          setLoading(false);
+        }
+      }
+    },
+    [quizId, resumeExistingAttempt]
+  );
 
   useEffect(() => {
-    initAttempt();
+    const cancelToken = { cancelled: false };
+    initAttempt(cancelToken);
+    return () => {
+      cancelToken.cancelled = true;
+    };
   }, [initAttempt]);
 
   const handleSelectChoice = (questionId, choiceId) => {
-    if (!attempt) return;
-    setAnswers((prev) => {
-      const next = { ...prev, [String(questionId)]: choiceId };
-      saveAnswersToStorage(attempt.tentative_id, next);
-      return next;
-    });
+    const currentAttempt = attemptRef.current;
+    if (!currentAttempt || submittingRef.current) return;
+    const next = { ...answersRef.current, [String(questionId)]: choiceId };
+    answersRef.current = next;
+    saveAnswersToStorage(currentAttempt.tentative_id, next);
+    setAnswers(next);
   };
 
   const performSubmit = useCallback(async () => {

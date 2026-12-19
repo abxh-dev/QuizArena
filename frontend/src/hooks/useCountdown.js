@@ -13,14 +13,13 @@ export function useCountdown(deadlineIso, { onExpire, enabled = true } = {}) {
     computeRemainingSeconds(deadlineIso)
   );
   const onExpireRef = useRef(onExpire);
-  const hasExpiredRef = useRef(false);
+  const expiredDeadlineRef = useRef(null);
 
   useEffect(() => {
     onExpireRef.current = onExpire;
   }, [onExpire]);
 
   useEffect(() => {
-    hasExpiredRef.current = false;
     setRemainingSeconds(computeRemainingSeconds(deadlineIso));
   }, [deadlineIso]);
 
@@ -31,15 +30,32 @@ export function useCountdown(deadlineIso, { onExpire, enabled = true } = {}) {
       const next = computeRemainingSeconds(deadlineIso);
       setRemainingSeconds(next);
 
-      if (next === 0 && !hasExpiredRef.current) {
-        hasExpiredRef.current = true;
+      if (next === 0 && expiredDeadlineRef.current !== deadlineIso) {
+        expiredDeadlineRef.current = deadlineIso;
         onExpireRef.current?.();
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        tick();
+      }
+    };
+
+    const handleFocus = () => {
+      tick();
+    };
+
     tick();
     const intervalId = window.setInterval(tick, 500);
-    return () => window.clearInterval(intervalId);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleFocus);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleFocus);
+    };
   }, [deadlineIso, enabled]);
 
   return {

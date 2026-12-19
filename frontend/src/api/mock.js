@@ -298,6 +298,165 @@ function stripCorrectFlags(questions) {
   }));
 }
 
+const CSV_REQUIRED_HEADERS = ['enonce', 'choix1', 'choix2', 'bonne_reponse', 'difficulte'];
+const CSV_CHOICE_HEADERS = ['choix1', 'choix2', 'choix3', 'choix4'];
+const CSV_DIFFICULTY_ALIASES = {
+  facile: 'FACILE',
+  easy: 'FACILE',
+  moyen: 'MOYEN',
+  medium: 'MOYEN',
+  difficile: 'DIFFICILE',
+  hard: 'DIFFICILE',
+};
+
+async function readCsvTextUtf8(file) {
+  const rawText =
+    typeof file.arrayBuffer === 'function'
+      ? new TextDecoder('utf-8').decode(await file.arrayBuffer())
+      : await file.text();
+  return rawText.replace(/^\uFEFF/, '');
+}
+
+function parseCsvLine(line, delimiter = ';') {
+  const fields = [];
+  let i = 0;
+  const len = line.length;
+
+  while (i <= len) {
+    let fieldStart = i;
+    while (fieldStart < len && line[fieldStart] === ' ') {
+      fieldStart += 1;
+    }
+
+    if (fieldStart < len && line[fieldStart] === '"') {
+      let pos = fieldStart + 1;
+      let value = '';
+      let closed = false;
+      while (pos < len) {
+        if (line[pos] === '"') {
+          if (pos + 1 < len && line[pos + 1] === '"') {
+            value += '"';
+            pos += 2;
+          } else {
+            pos += 1;
+            closed = true;
+            break;
+          }
+        } else {
+          value += line[pos];
+          pos += 1;
+        }
+      }
+      if (closed) {
+        while (pos < len && line[pos] !== delimiter) {
+          value += line[pos];
+          pos += 1;
+        }
+      }
+      fields.push(value.trim());
+      if (pos < len && line[pos] === delimiter) {
+        i = pos + 1;
+        if (i === len) {
+          fields.push('');
+          break;
+        }
+      } else {
+        break;
+      }
+    } else {
+      const delimIdx = line.indexOf(delimiter, i);
+      if (delimIdx === -1) {
+        fields.push(line.slice(i).trim());
+        break;
+      }
+      fields.push(line.slice(i, delimIdx).trim());
+      i = delimIdx + 1;
+      if (i === len) {
+        fields.push('');
+        break;
+      }
+    }
+  }
+
+  return fields;
+}
+
+function buildCsvHeaderIndex(headerLine) {
+  const headers = parseCsvLine(headerLine, ';').map((h) => h.trim().toLowerCase());
+  const headerIndex = Object.create(null);
+  headers.forEach((name, idx) => {
+    if (name && !(name in headerIndex)) {
+      headerIndex[name] = idx;
+    }
+  });
+  return headerIndex;
+}
+
+function getCsvField(cols, headerIndex, columnName) {
+  const idx = headerIndex[columnName];
+  if (idx === undefined || idx >= cols.length) {
+    return '';
+  }
+  return cols[idx].trim();
+}
+
+function validateCsvRow(cols, headerIndex) {
+  const enonce = getCsvField(cols, headerIndex, 'enonce').replace(/\s+/g, ' ').trim();
+  if (!enonce) {
+    return { error: 'Énoncé vide : la question doit contenir un texte.' };
+  }
+
+  const rawChoices = CSV_CHOICE_HEADERS.map((colName) => getCsvField(cols, headerIndex, colName));
+  const nonEmptyChoices = rawChoices
+    .map((texte, idx) => ({ texte, position: idx + 1 }))
+    .filter((c) => c.texte !== '');
+
+  if (nonEmptyChoices.length < 2) {
+    return { error: 'Moins de 2 choix de réponse non vides.' };
+  }
+
+  const seenChoices = new Set();
+  for (const choice of nonEmptyChoices) {
+    if (seenChoices.has(choice.texte)) {
+      return { error: 'Choix de réponse en double.' };
+    }
+    seenChoices.add(choice.texte);
+  }
+
+  const rawBonne = getCsvField(cols, headerIndex, 'bonne_reponse');
+  if (!/^\d+$/.test(rawBonne)) {
+    return {
+      error: `Bonne réponse invalide "${rawBonne}" (numéro de choix attendu à partir de 1).`,
+    };
+  }
+
+  const bonneNum = Number(rawBonne);
+  if (bonneNum < 1 || bonneNum > rawChoices.length || !rawChoices[bonneNum - 1]) {
+    return {
+      error: `Bonne réponse hors plage ou correspondant à un choix vide (${rawBonne}).`,
+    };
+  }
+
+  const rawDifficulte = getCsvField(cols, headerIndex, 'difficulte');
+  const difficulte = CSV_DIFFICULTY_ALIASES[rawDifficulte.toLowerCase()];
+  if (!difficulte) {
+    return {
+      error: `Difficulté inconnue "${rawDifficulte}" (attendu : FACILE, MOYEN ou DIFFICILE).`,
+    };
+  }
+
+  return {
+    question: {
+      enonce,
+      difficulte,
+      choices: nonEmptyChoices.map((c) => ({
+        texte: c.texte,
+        est_correct: c.position === bonneNum,
+      })),
+    },
+  };
+}
+
 export const mockApi = {
   async health() {
     await wait(200);
@@ -519,74 +678,66 @@ export const mockApi = {
       throw new ApiError({ status: 400, message: 'Aucun fichier CSV fourni.' });
     }
 
-    const text = await file.text();
-    const lines = text
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
+    const text = await readCsvTextUtf8(file);
+    const rawLines = text.split(/\r\n|\n|\r/);
+    while (rawLines.length > 0 && rawLines[rawLines.length - 1].trim() === '') {
+      rawLines.pop();
+    }
 
-    if (lines.length <= 1) {
-      return {
-        total: 4,
-        acceptees: 2,
-        rejets: [
-          { ligne: 2, raison: 'Difficulté invalide ("EXPERT" non reconnue)' },
-          { ligne: 4, raison: 'Aucune bonne réponse indiquée dans la ligne' },
-        ],
-      };
+    if (rawLines.length === 0 || !rawLines[0].trim()) {
+      throw new ApiError({
+        status: 400,
+        message: "Le fichier CSV est vide ou ne contient pas d'en-tête.",
+      });
+    }
+
+    const headerIndex = buildCsvHeaderIndex(rawLines[0]);
+    const missingHeaders = CSV_REQUIRED_HEADERS.filter((col) => !(col in headerIndex));
+    if (missingHeaders.length > 0) {
+      throw new ApiError({
+        status: 400,
+        message: `En-tête CSV invalide (colonnes manquantes : ${missingHeaders.join(', ')}). Format attendu : enonce;choix1;choix2;choix3;choix4;bonne_reponse;difficulte`,
+      });
     }
 
     const rejets = [];
+    let total = 0;
     let acceptees = 0;
-    const dataLines = lines.slice(1);
 
-    dataLines.forEach((line, index) => {
-      const lineNum = index + 2;
-      const cols = line.split(/[;,]/).map((c) => c.trim());
-      if (cols.length < 4) {
-        rejets.push({ ligne: lineNum, raison: 'Nombre de colonnes insuffisant (minimum 4)' });
-        return;
+    for (let i = 1; i < rawLines.length; i += 1) {
+      const line = rawLines[i];
+      if (!line.trim()) {
+        continue;
       }
-      const [enonce, difficulte, c1, c2, bonne] = cols;
-      if (!enonce) {
-        rejets.push({ ligne: lineNum, raison: "L'énoncé de la question est vide" });
-        return;
-      }
-      const diffUpper = (difficulte || '').toUpperCase();
-      if (!['FACILE', 'MOYEN', 'DIFFICILE'].includes(diffUpper)) {
-        rejets.push({
-          ligne: lineNum,
-          raison: `Difficulté invalide "${difficulte || ''}" (attendu : FACILE, MOYEN ou DIFFICILE)`,
-        });
-        return;
-      }
-      if (!c1 || !c2) {
-        rejets.push({ ligne: lineNum, raison: 'Au moins 2 choix de réponse sont requis' });
-        return;
-      }
-      const correctIdx = Number(bonne || 1);
-      if (![1, 2].includes(correctIdx)) {
-        rejets.push({ ligne: lineNum, raison: 'Index de bonne réponse invalide (attendu 1 ou 2)' });
-        return;
+
+      total += 1;
+      const lineNum = i + 1;
+      const cols = parseCsvLine(line, ';');
+      const { error, question } = validateCsvRow(cols, headerIndex);
+
+      if (error) {
+        rejets.push({ ligne: lineNum, raison: error });
+        continue;
       }
 
       db.questions.push({
         id: db.nextIds.question++,
         quiz_id: Number(quizId),
-        enonce,
-        difficulte: diffUpper,
+        enonce: question.enonce,
+        difficulte: question.difficulte,
         source: 'CSV',
-        choix: [
-          { id: db.nextIds.choice++, texte: c1, est_correct: correctIdx === 1 },
-          { id: db.nextIds.choice++, texte: c2, est_correct: correctIdx === 2 },
-        ],
+        choix: question.choices.map((c) => ({
+          id: db.nextIds.choice++,
+          texte: c.texte,
+          est_correct: c.est_correct,
+        })),
       });
       acceptees += 1;
-    });
+    }
 
     saveDb(db);
     return {
-      total: dataLines.length,
+      total,
       acceptees,
       rejets,
     };
